@@ -33,6 +33,11 @@ final class BisualMonitorClient
         return isset($this->disabled_commands[$command_name]);
     }
 
+    public function isEnabled(): bool
+    {
+        return $this->enabled && $this->company_uuid !== '' && $this->company_product_uuid !== '' && $this->host !== '';
+    }
+
     public function reportStart(string $slug): void
     {
         $this->post($slug, 'start');
@@ -70,7 +75,7 @@ final class BisualMonitorClient
      */
     private function post(string $slug, string $action, array $extra = []): void
     {
-        if (! $this->enabled || $this->company_uuid === '' || $this->company_product_uuid === '' || $this->host === '') {
+        if (! $this->isEnabled()) {
             return;
         }
 

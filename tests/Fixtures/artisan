@@ -1,0 +1,68 @@
+<?php
+
+declare(strict_types=1);
+
+use Bisual\Monitor\BisualMonitorServiceProvider;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Contracts\Debug\ShouldntReport;
+use Illuminate\Foundation\Application;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Http;
+use Symfony\Component\Console\Input\ArgvInput;
+
+$loader = require getenv('MONITOR_TEST_AUTOLOAD');
+$source = dirname(__DIR__, 2).'/src';
+foreach (glob($source.'/*.php') as $file) {
+    $loader->addClassMap(['Bisual\\Monitor\\'.basename($file, '.php') => $file]);
+}
+
+final class UnreportedCommandFailure extends RuntimeException implements ShouldntReport {}
+
+function failCommand(string $argument, string $message): never
+{
+    throw new UnreportedCommandFailure($message, previous: new LogicException('Underlying test error'));
+}
+
+$app = Application::configure(basePath: __DIR__)
+    ->withExceptions()
+    ->withProviders([BisualMonitorServiceProvider::class], withBootstrapProviders: false)
+    ->withSchedule(function (Schedule $schedule): void {
+        $schedule->command('test:foreground', ['private command argument'])->everyMinute();
+        $schedule->command('test:background')->everyMinute()->runInBackground();
+        $schedule->command('test:other-background')->everyMinute()->runInBackground();
+        $schedule->command('test:exit-code')->everyMinute();
+        $schedule->command('test:success')->everyMinute()->sendOutputTo(getenv('MONITOR_TEST_OUTPUT'));
+        $schedule->command('test:disabled')->everyMinute()->disableBisualMonitor();
+        $schedule->call(fn () => throw new RuntimeException('Scheduled callback failed'))->name('test:callback')->everyMinute();
+    })
+    ->create();
+
+$app->booted(function (): void {
+    config(['app.env' => 'production', 'cache.default' => 'array', 'logging.default' => 'stderr']);
+    Http::fake(function (Request $request) {
+        file_put_contents(getenv('MONITOR_TEST_REQUESTS'), json_encode($request->data(), JSON_THROW_ON_ERROR)."\n", FILE_APPEND | LOCK_EX);
+
+        return Http::response(status: 202);
+    });
+    Artisan::command('test:foreground {argument}', function (): never {
+        failCommand($this->argument('argument'), 'Foreground command failed');
+    });
+    Artisan::command('test:background', function (): never {
+        throw new RuntimeException('Background command failed');
+    });
+    Artisan::command('test:other-background', function (): never {
+        throw new RuntimeException('Other background command failed');
+    });
+    Artisan::command('test:exit-code', fn (): int => 7);
+    Artisan::command('test:success', function (): int {
+        $this->info('Scheduled output');
+
+        return 0;
+    });
+    Artisan::command('test:disabled', function (): never {
+        throw new RuntimeException('Disabled command failed');
+    });
+});
+
+exit($app->handleCommand(new ArgvInput));

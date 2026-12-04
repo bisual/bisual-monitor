@@ -9,6 +9,7 @@ use Illuminate\Console\Events\ScheduledTaskFailed;
 use Illuminate\Console\Events\ScheduledTaskFinished;
 use Illuminate\Console\Events\ScheduledTaskStarting;
 use Illuminate\Console\Scheduling\Event as SchedulingEvent;
+use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
 
@@ -17,6 +18,9 @@ final class BisualMonitorServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->mergeConfigFrom(__DIR__.'/../config/bisual-monitor.php', 'bisual-monitor');
+
+        $this->app->singleton(ScheduledCommandFailure::class);
+        $this->app->singleton(ReportScheduledCommandCheckIn::class);
 
         $this->app->singleton(BisualMonitorClient::class, function ($app): BisualMonitorClient {
             return new BisualMonitorClient(
@@ -36,6 +40,11 @@ final class BisualMonitorServiceProvider extends ServiceProvider
             $this->publishes([
                 __DIR__.'/../config/bisual-monitor.php' => config_path('bisual-monitor.php'),
             ], 'bisual-monitor-config');
+
+            $failure = $this->app->make(ScheduledCommandFailure::class);
+            if ($failure->shouldCaptureException()) {
+                $this->app->extend(ExceptionHandler::class, fn (ExceptionHandler $handler): ExceptionHandler => new CaptureScheduledCommandException($handler, $failure));
+            }
         }
 
         $this->registerScheduleMacros();

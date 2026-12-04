@@ -13,26 +13,36 @@ use Illuminate\Console\Scheduling\Event as SchedulingEvent;
 
 final class ReportScheduledCommandCheckIn
 {
-    public function __construct(private readonly BisualMonitorClient $client) {}
+    private ?SchedulingEvent $reported_failure = null;
+
+    public function __construct(
+        private readonly BisualMonitorClient $client,
+        private readonly ScheduledCommandFailure $failure,
+    ) {}
 
     public function handleStarting(ScheduledTaskStarting $event): void
     {
         $task = $event->task;
+        $this->reported_failure = null;
         if ($this->shouldSkip($task)) {
             return;
         }
 
-        $this->client->reportStart($this->resolveSlug($task));
+        $name = $this->resolveMonitorName($task);
+        $this->client->reportStart($this->client->resolveSlug($name));
+        $this->failure->start($task);
     }
 
     public function handleFinished(ScheduledTaskFinished $event): void
     {
         $task = $event->task;
-        if ($this->shouldSkip($task) || $task->runInBackground) {
+        $skipped_overlap = $task->skippedBecauseOverlapping ?? false;
+        $failure = $this->failure->finish($task, background_started: $task->runInBackground && ! $skipped_overlap);
+        if ($this->shouldSkip($task)) {
             return;
         }
 
-        if ($task->skippedBecauseOverlapping) {
+        if ($skipped_overlap) {
             $this->client->reportEnd(
                 $this->resolveSlug($task),
                 'Skipped: overlapping run in progress',
@@ -41,8 +51,15 @@ final class ReportScheduledCommandCheckIn
             return;
         }
 
-        // Foreground non-zero exit: ScheduledTaskFailed follows with the exception.
+        if ($task->runInBackground) {
+            return;
+        }
+
+        // Laravel 10 and 11 only emit ScheduledTaskFinished for nonzero exits. Newer versions also emit ScheduledTaskFailed.
         if ((int) $task->exitCode !== 0) {
+            $this->reported_failure = $task;
+            $this->reportExitFailure($task, $failure);
+
             return;
         }
 
@@ -55,48 +72,52 @@ final class ReportScheduledCommandCheckIn
     public function handleFailed(ScheduledTaskFailed $event): void
     {
         $task = $event->task;
-        if ($this->shouldSkip($task)) {
+        $failure = $this->failure->finish($task);
+        if ($this->reported_failure === $task || $this->shouldSkip($task)) {
             return;
         }
 
-        $exception = $event->exception;
+        $failure ??= ScheduledCommandFailure::describe($event->exception);
 
         $this->client->reportError(
             $this->resolveSlug($task),
-            $exception->getMessage(),
+            $failure['message'],
             $this->resolveTaskOutput($task),
-            $exception->__toString(),
+            $failure['trace'],
         );
     }
 
     public function handleBackgroundFinished(ScheduledBackgroundTaskFinished $event): void
     {
         $task = $event->task;
+        $failure = $this->failure->finishBackground($task);
         if ($this->shouldSkip($task)) {
             return;
         }
 
-        $slug = $this->resolveSlug($task);
-        $output = $this->resolveTaskOutput($task);
-        $exit_code = (int) ($task->exitCode ?? 0);
-
-        if ($exit_code !== 0) {
-            $this->client->reportError(
-                $slug,
-                "Scheduled command failed with exit code {$exit_code}",
-                $output,
-                null,
-            );
+        if ((int) $task->exitCode !== 0) {
+            $this->reportExitFailure($task, $failure);
 
             return;
         }
 
-        $this->client->reportEnd($slug, $output);
+        $this->client->reportEnd($this->resolveSlug($task), $this->resolveTaskOutput($task));
+    }
+
+    /** @param  array{message: string, trace: string}|null  $failure */
+    private function reportExitFailure(SchedulingEvent $task, ?array $failure): void
+    {
+        $this->client->reportError(
+            $this->resolveSlug($task),
+            $failure['message'] ?? "Scheduled command failed with exit code {$task->exitCode}",
+            $this->resolveTaskOutput($task),
+            $failure['trace'] ?? null,
+        );
     }
 
     private function shouldSkip(SchedulingEvent $task): bool
     {
-        if ($this->isTaskMonitorDisabled($task)) {
+        if (! $this->client->isEnabled() || $this->isTaskMonitorDisabled($task)) {
             return true;
         }
 
